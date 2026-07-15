@@ -1,10 +1,20 @@
-*.pt
-*.bin
-*.json
+# IDE
+.idea/
+
+# data
+*.csv
 *.jsonl
+images_2/
+
+# local models/checkpoints
+instructblip-flan-t5-xl*/
 runs/
 *.pt
+*.pth
 *.bin
-*.json
-*.jsonl
-runs/
+*.safetensors
+
+# cache
+__pycache__/
+*.pyc
+.cache/

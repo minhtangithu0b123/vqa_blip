@@ -19,13 +19,14 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Sequence
-
+from transformers import get_cosine_schedule_with_warmup
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -37,6 +38,9 @@ class Sample:
     image: str
     question: str
     answer: str
+    answer_label: str | None = None
+    blank_question: str | None = None
+    choices: list[str] | None = None
 
 
 def normalize_text(text: str) -> str:
@@ -45,6 +49,86 @@ def normalize_text(text: str) -> str:
 
 def exact_match(prediction: str, target: str) -> bool:
     return normalize_text(prediction) == normalize_text(target)
+
+
+def strip_choice_prefix(choice: str) -> str:
+    choice = choice.strip()
+    if ":" in choice:
+        prefix, rest = choice.split(":", 1)
+        if prefix.strip().upper() in {"A", "B", "C", "D"}:
+            return rest.strip()
+    if "." in choice:
+        prefix, rest = choice.split(".", 1)
+        if prefix.strip().upper() in {"A", "B", "C", "D"}:
+            return rest.strip()
+    return choice
+
+
+def infer_answer_label(answer: str, choices: list[str] | None) -> str | None:
+    label = answer.strip().upper()
+    if label in {"A", "B", "C", "D"}:
+        return label
+    if not choices:
+        return None
+
+    ans = normalize_text(answer)
+    labels = ["A", "B", "C", "D"]
+    for current_label, choice in zip(labels, choices):
+        choice_text = normalize_text(strip_choice_prefix(choice))
+        if choice_text and ans == choice_text:
+            return current_label
+    for current_label, choice in zip(labels, choices):
+        choice_text = normalize_text(strip_choice_prefix(choice))
+        if choice_text and (choice_text in ans or ans in choice_text):
+            return current_label
+    return None
+
+
+def parse_predicted_choice_label(prediction: str, choices: list[str] | None = None) -> str | None:
+    text = prediction.strip().upper()
+    for label in ["A", "B", "C", "D"]:
+        if text == label:
+            return label
+        if text.startswith(f"{label}:") or text.startswith(f"{label}."):
+            return label
+        if text.startswith(f"OPTION {label}") or text.startswith(f"ANSWER {label}"):
+            return label
+
+    label_match = re.search(r"\b([ABCD])\b", text)
+    if label_match is not None:
+        return label_match.group(1)
+
+    if choices:
+        pred_norm = normalize_text(prediction)
+        labels = ["A", "B", "C", "D"]
+        for label, choice in zip(labels, choices):
+            choice_text = normalize_text(strip_choice_prefix(choice))
+            if choice_text and pred_norm == choice_text:
+                return label
+        for label, choice in zip(labels, choices):
+            choice_text = normalize_text(strip_choice_prefix(choice))
+            if choice_text and choice_text in pred_norm:
+                return label
+    return None
+
+
+def get_choice_text_by_label(choices: list[str] | None, label: str | None) -> str | None:
+    if not choices or not label:
+        return None
+    labels = ["A", "B", "C", "D"]
+    label = label.strip().upper()
+    for current_label, choice in zip(labels, choices):
+        if current_label == label:
+            return strip_choice_prefix(choice)
+    return None
+
+
+def resolve_blank_prediction(prediction: str, sample: Sample) -> tuple[str, str | None, str | None]:
+    pred_label = parse_predicted_choice_label(prediction, sample.choices)
+    predicted_text = get_choice_text_by_label(sample.choices, pred_label)
+    if predicted_text:
+        return predicted_text, pred_label, predicted_text
+    return prediction, pred_label, predicted_text
 
 
 def read_jsonl(path: Path) -> List[Sample]:
@@ -61,12 +145,52 @@ def read_jsonl(path: Path) -> List[Sample]:
             image = obj["image"]
             question = obj.get("question") or obj.get("query") or obj.get("prompt")
             answer = obj.get("answer") or obj.get("text") or obj.get("caption")
+            blank_question = (
+                    obj.get("blank_question")
+                    or obj.get("question_blank")
+                    or obj.get("blank")
+            )
+            choices = None
+            raw_choices = obj.get("choices") or obj.get("options")
+            if isinstance(raw_choices, list):
+                choices = [str(x) for x in raw_choices if str(x).strip()]
+            else:
+                choice_keys = [
+                    "choice_a",
+                    "choice_b",
+                    "choice_c",
+                    "choice_d",
+                    "Choice A",
+                    "Choice B",
+                    "Choice C",
+                    "Choice D",
+                    "A",
+                    "B",
+                    "C",
+                    "D",
+                ]
+                extracted = []
+                for key in choice_keys:
+                    value = obj.get(key)
+                    if value is not None and str(value).strip():
+                        extracted.append(str(value))
+                if extracted:
+                    choices = extracted
             if question is None or answer is None:
                 raise ValueError(
                     "Each row must contain image/question/answer "
                     "(or compatible aliases like text/caption for answer)."
                 )
-            rows.append(Sample(image=str(image), question=str(question), answer=str(answer)))
+            rows.append(
+                Sample(
+                    image=str(image),
+                    question=str(question),
+                    answer=str(answer),
+                    answer_label=str(obj.get("answer_label")) if obj.get("answer_label") is not None else None,
+                    blank_question=str(blank_question) if blank_question is not None else None,
+                    choices=choices,
+                )
+            )
     if not rows:
         raise ValueError(f"No samples found in {path}")
     return rows
@@ -107,26 +231,44 @@ def set_module(root: nn.Module, path: str, new_module: nn.Module) -> None:
 class LoRALinear(nn.Module):
     def __init__(self, base_layer: nn.Linear, rank: int, alpha: float, dropout: float):
         super().__init__()
-        if not isinstance(base_layer, nn.Linear):
-            raise TypeError("LoRALinear expects nn.Linear")
         self.base = base_layer
         self.rank = rank
-        self.alpha = alpha
         self.scaling = alpha / rank if rank > 0 else 1.0
         self.dropout = nn.Dropout(dropout)
+
+        # Lấy device từ base_layer để đảm bảo LoRA layer nằm cùng chỗ
+        device = base_layer.weight.device
+        dtype = base_layer.weight.dtype
+
         self.lora_A = nn.Linear(base_layer.in_features, rank, bias=False)
         self.lora_B = nn.Linear(rank, base_layer.out_features, bias=False)
+
+        # Đưa các tham số này về đúng device
+        self.lora_A.to(device=device, dtype=dtype)
+        self.lora_B.to(device=device, dtype=dtype)
+
         nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
         nn.init.zeros_(self.lora_B.weight)
+
         for p in self.base.parameters():
             p.requires_grad = False
+
+    @property
+    def weight(self):
+        return self.base.weight
+
+    @property
+    def bias(self):
+        return self.base.bias
 
     def forward(self, x):
         out = self.base(x)
         if self.rank <= 0:
             return out
-        lora_out = self.lora_B(self.lora_A(self.dropout(x))) * self.scaling
-        return out + lora_out
+        lora_dtype = self.lora_A.weight.dtype
+        lora_input = self.dropout(x).to(dtype=lora_dtype)
+        lora_out = self.lora_B(self.lora_A(lora_input)) * self.scaling
+        return out + lora_out.to(dtype=out.dtype)
 
 
 def collect_linear_paths(model: nn.Module, prefixes: Sequence[str]) -> List[str]:
@@ -172,6 +314,17 @@ def trainable_parameter_count(model: nn.Module) -> tuple[int, int]:
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     return trainable, total
+
+
+def promote_trainable_parameters_to_float32(model: nn.Module) -> int:
+    promoted = 0
+    for param in model.parameters():
+        if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
+            param.data = param.data.float()
+            if param.grad is not None:
+                param.grad.data = param.grad.data.float()
+            promoted += param.numel()
+    return promoted
 
 
 def format_seconds(seconds: float) -> str:
@@ -376,8 +529,33 @@ def make_batch(
 
 
 @torch.no_grad()
+def build_eval_prompt(sample: Sample, eval_format: str) -> str:
+    if eval_format == "blank":
+        return sample.blank_question or sample.question
+
+    if eval_format == "choice":
+        if sample.choices:
+            lines = [f"Question: {sample.question.strip()}", "Choices:"]
+            labels = ["A", "B", "C", "D"]
+            for label, choice in zip(labels, sample.choices):
+                lines.append(f"{label}. {strip_choice_prefix(choice)}")
+            lines.append("Answer:")
+            return "\n".join(lines)
+        return sample.question
+
+    return sample.question
+
+
 @torch.no_grad()
-def evaluate(model, processor, tokenizer, data: Sequence[Sample], device: torch.device, max_new_tokens: int):
+def evaluate(
+        model,
+        processor,
+        tokenizer,
+        data: Sequence[Sample],
+        device: torch.device,
+        max_new_tokens: int,
+        eval_format: str = "open",
+):
     model.eval()
     rows = []
 
@@ -388,48 +566,72 @@ def evaluate(model, processor, tokenizer, data: Sequence[Sample], device: torch.
     rouge_scorer_inst = rouge_scorer.RougeScorer(['rougeL'], use_stemmer=True)
     smoothie = SmoothingFunction().method4
 
-    # tqdm giúp hiển thị thanh phần trăm chạy Test
     for sample in tqdm(data, desc="Đang chạy Eval/Test"):
         from PIL import Image
         image = Image.open(sample.image).convert("RGB")
-        prompt = sample.question
+        prompt = build_eval_prompt(sample, eval_format)
         inputs = processor(images=image, text=prompt, return_tensors="pt")
         inputs = {k: v.to(device) for k, v in inputs.items()}
         output_ids = model.generate(**inputs, max_new_tokens=max_new_tokens)
         prediction = tokenizer.decode(output_ids[0], skip_special_tokens=True)
 
-        # 1. Tính Exact Match
-        is_correct = exact_match(prediction, sample.answer)
-
-        # 2. Tính BLEU Score
-        ref_tokens = [normalize_text(sample.answer).split()]
-        pred_tokens = normalize_text(prediction).split()
-        bleu = sentence_bleu(ref_tokens, pred_tokens, smoothing_function=smoothie)
-
-        # 3. Tính ROUGE-L Score
-        rouge_l = rouge_scorer_inst.score(sample.answer, prediction)['rougeL'].fmeasure
-
-        rows.append(
-            {
-                "image": sample.image,
-                "question": sample.question,
+        if eval_format == "choice":
+            target_label = sample.answer_label or infer_answer_label(sample.answer, sample.choices)
+            pred_label = parse_predicted_choice_label(prediction, sample.choices)
+            predicted_text = get_choice_text_by_label(sample.choices, pred_label)
+            is_correct = (
+                    target_label is not None
+                    and pred_label is not None
+                    and normalize_text(pred_label) == normalize_text(target_label)
+            )
+            row = {
                 "target": sample.answer,
-                "prediction": prediction,
+                "target_label": target_label,
+                "raw_prediction": prediction,
+                "predicted_label": pred_label,
+                "predicted_text": predicted_text,
+                "prediction": f"{pred_label} {predicted_text}" if pred_label and predicted_text else prediction,
                 "correct": is_correct,
-                "bleu": bleu,
-                "rouge_l": rouge_l
             }
+            rows.append(row)
+            continue
+
+        scored_prediction = prediction
+        pred_label = None
+        predicted_text = None
+        if eval_format == "blank":
+            scored_prediction, pred_label, predicted_text = resolve_blank_prediction(prediction, sample)
+
+        is_correct = exact_match(scored_prediction, sample.answer)
+        ref_tokens = [normalize_text(sample.answer).split()]
+        pred_tokens = normalize_text(scored_prediction).split()
+        bleu1 = sentence_bleu(
+            ref_tokens,
+            pred_tokens,
+            weights=(1.0, 0.0, 0.0, 0.0),
+            smoothing_function=smoothie,
         )
+        rouge_l = rouge_scorer_inst.score(sample.answer, scored_prediction)['rougeL'].fmeasure
 
-    acc = sum(int(r["correct"]) for r in rows) / max(1, len(rows))
-    avg_bleu = sum(r["bleu"] for r in rows) / max(1, len(rows))
-    avg_rouge = sum(r["rouge_l"] for r in rows) / max(1, len(rows))
+        rows.append({
+            "target": sample.answer,
+            "raw_prediction": prediction,
+            "predicted_label": pred_label,
+            "predicted_text": predicted_text,
+            "prediction": scored_prediction,
+            "correct": is_correct,
+            "bleu1": bleu1,
+            "rouge_l": rouge_l
+        })
 
-    metrics = {
-        "exact_match": acc,
-        "bleu": avg_bleu,
-        "rouge_l": avg_rouge
-    }
+    total = max(1, len(rows))
+    acc = sum(int(r["correct"]) for r in rows) / total
+    metrics = {"accuracy": acc}
+    if eval_format != "choice":
+        metrics["exact_match"] = acc
+        metrics["bleu1"] = sum(r["bleu1"] for r in rows) / total
+    if eval_format == "open":
+        metrics["rouge_l"] = sum(r["rouge_l"] for r in rows) / total
 
     return metrics, rows
 
@@ -443,6 +645,9 @@ def run_stage1(args, processor, model, train_data, val_data, device, dtype):
         if hasattr(model.config, "use_cache"):
             model.config.use_cache = False
 
+    promoted = promote_trainable_parameters_to_float32(model)
+    if promoted:
+        print(f"[stage1] promoted trainable params to float32: {promoted:,}")
     trainable, total = trainable_parameter_count(model)
     print(f"[stage1] trainable params: {trainable:,} / {total:,}")
 
@@ -474,8 +679,25 @@ def run_stage1(args, processor, model, train_data, val_data, device, dtype):
         losses = []
         num_batches = max(1, (len(train_data) + args.batch_size - 1) // args.batch_size)
         num_updates = max(1, math.ceil(num_batches / max(1, args.grad_accum_steps)))
+        print(
+            f"[stage1] starting epoch={epoch}/{args.stage1_epochs} "
+            f"batches={num_batches} updates={num_updates}",
+            flush=True,
+        )
         optimizer.zero_grad(set_to_none=True)
-        for step, batch in enumerate(batch_iter(train_data, args.batch_size, seed=args.seed + epoch), start=1):
+        train_iter = batch_iter(train_data, args.batch_size, seed=args.seed + epoch)
+        progress_bar = None
+        if args.log_every <= 0:
+            from tqdm.auto import tqdm
+
+            progress_bar = tqdm(
+                train_iter,
+                total=num_batches,
+                desc=f"[stage1] epoch {epoch}/{args.stage1_epochs}",
+                dynamic_ncols=True,
+            )
+            train_iter = progress_bar
+        for step, batch in enumerate(train_iter, start=1):
             inputs, labels = make_batch(processor, tokenizer, batch, device, args.max_answer_length)
             with torch.autocast(device_type="cuda", dtype=dtype) if use_amp else nullcontext():
                 outputs = model(
@@ -517,7 +739,10 @@ def run_stage1(args, processor, model, train_data, val_data, device, dtype):
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
-            if step == num_batches:
+            if progress_bar is not None:
+                update_idx = min(num_updates, math.ceil(step / max(1, args.grad_accum_steps)))
+                progress_bar.set_postfix(loss=f"{loss.item():.4f}", update=f"{update_idx}/{num_updates}")
+            elif step == 1 or step % args.log_every == 0 or step == num_batches:
                 elapsed = time.perf_counter() - epoch_start
                 eta = (elapsed / step) * (num_batches - step) if step > 0 else 0.0
                 update_idx = min(num_updates, math.ceil(step / max(1, args.grad_accum_steps)))
@@ -530,7 +755,8 @@ def run_stage1(args, processor, model, train_data, val_data, device, dtype):
 
         val_acc = None
         if val_data:
-            val_acc, _ = evaluate(model, processor, tokenizer, val_data, device, args.max_new_tokens)
+            val_metrics, _ = evaluate(model, processor, tokenizer, val_data, device, args.max_new_tokens)
+            val_acc = val_metrics["exact_match"]
             best_acc = max(best_acc, val_acc)
         avg_loss = sum(losses) / max(1, len(losses))
         epoch_time = time.perf_counter() - epoch_start
@@ -577,11 +803,33 @@ def run_stage1(args, processor, model, train_data, val_data, device, dtype):
     print(f"[stage1] saved to {args.output_dir}")
 
 
+def load_stage1_checkpoint(model: nn.Module, checkpoint_path: str):
+    print(f"[*] Đang nạp trọng số Stage 1 từ: {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    state_dict = checkpoint["model_state_dict"] if "model_state_dict" in checkpoint else checkpoint
+
+    target_state_dict = model.state_dict()
+    new_state_dict = {}
+    for k, v in state_dict.items():
+        new_k = k
+        if new_k.startswith("module."):
+            new_k = new_k[7:]
+        if new_k.startswith("model.") and new_k not in target_state_dict:
+            new_k = new_k[6:]
+        if new_k not in target_state_dict and ("model." + new_k) in target_state_dict:
+            new_k = "model." + new_k
+        new_state_dict[new_k] = v
+
+    msg = model.load_state_dict(new_state_dict, strict=False)
+    print(f"[*] Nạp Stage 1 xong. Bỏ qua các key mới: {msg.missing_keys[:3]}...")
+    return model
+
+
 def run_stage2(args, processor, model, train_data, val_data, device, dtype):
     if args.stage1_checkpoint is None:
         raise SystemExit("--stage1-checkpoint is required for stage 2")
 
-    load_state_dict(model, args.stage1_checkpoint, strict=True)
+    load_stage1_checkpoint(model, str(args.stage1_checkpoint))
 
     lora_prefixes = [p.strip() for p in args.lora_target_prefixes.split(",") if p.strip()]
     injected_paths = inject_lora(
@@ -591,16 +839,22 @@ def run_stage2(args, processor, model, train_data, val_data, device, dtype):
         alpha=args.lora_alpha,
         dropout=args.lora_dropout,
     )
+    model.to(device)
 
     freeze_all(model)
     for name, param in model.named_parameters():
         if "lora_A.weight" in name or "lora_B.weight" in name:
             param.requires_grad = True
+    trainable_params = [n for n, p in model.named_parameters() if p.requires_grad]
+    print(f"[stage2] trainable LoRA tensors: {len(trainable_params)}")
     if args.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
         if hasattr(model.config, "use_cache"):
             model.config.use_cache = False
 
+    promoted = promote_trainable_parameters_to_float32(model)
+    if promoted:
+        print(f"[stage2] promoted trainable params to float32: {promoted:,}")
     trainable, total = trainable_parameter_count(model)
     print(f"[stage2] injected {len(injected_paths)} linear layers with LoRA")
     print(f"[stage2] trainable params: {trainable:,} / {total:,}")
@@ -610,6 +864,11 @@ def run_stage2(args, processor, model, train_data, val_data, device, dtype):
         lr=args.lora_lr,
         weight_decay=args.weight_decay,
     )
+    steps_per_epoch = math.ceil(
+        max(1, math.ceil(len(train_data) / args.batch_size)) / max(1, args.grad_accum_steps)
+    )
+    num_training_steps = max(1, steps_per_epoch * args.lora_epochs)
+    scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=100, num_training_steps=num_training_steps)
 
     tokenizer = processor.tokenizer
     best_acc = -1.0
@@ -623,7 +882,8 @@ def run_stage2(args, processor, model, train_data, val_data, device, dtype):
     if start_epoch > args.lora_epochs:
         print(f"[stage2] nothing to train because start_epoch={start_epoch} > lora_epochs={args.lora_epochs}")
         return
-
+    use_scaler = use_amp and (dtype == torch.float16)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
     for epoch in range(1, args.lora_epochs + 1):
         if epoch < start_epoch:
             continue
@@ -632,8 +892,25 @@ def run_stage2(args, processor, model, train_data, val_data, device, dtype):
         losses = []
         num_batches = max(1, (len(train_data) + args.batch_size - 1) // args.batch_size)
         num_updates = max(1, math.ceil(num_batches / max(1, args.grad_accum_steps)))
+        print(
+            f"[stage2] starting epoch={epoch}/{args.lora_epochs} "
+            f"batches={num_batches} updates={num_updates}",
+            flush=True,
+        )
         optimizer.zero_grad(set_to_none=True)
-        for step, batch in enumerate(batch_iter(train_data, args.batch_size, seed=args.seed + 1000 + epoch), start=1):
+        train_iter = batch_iter(train_data, args.batch_size, seed=args.seed + 1000 + epoch)
+        progress_bar = None
+        if args.log_every <= 0:
+            from tqdm.auto import tqdm
+
+            progress_bar = tqdm(
+                train_iter,
+                total=num_batches,
+                desc=f"[stage2] epoch {epoch}/{args.lora_epochs}",
+                dynamic_ncols=True,
+            )
+            train_iter = progress_bar
+        for step, batch in enumerate(train_iter, start=1):
             inputs, labels = make_batch(processor, tokenizer, batch, device, args.max_answer_length)
             with torch.autocast(device_type="cuda", dtype=dtype) if use_amp else nullcontext():
                 outputs = model(
@@ -653,25 +930,36 @@ def run_stage2(args, processor, model, train_data, val_data, device, dtype):
                 optimizer.zero_grad(set_to_none=True)
                 continue
             loss_to_backprop = loss / max(1, args.grad_accum_steps)
-            loss_to_backprop.backward()
+            if use_scaler:
+                scaler.scale(loss_to_backprop).backward()
+            else:
+                loss_to_backprop.backward()
             losses.append(float(loss.item()))
             should_step = (step % max(1, args.grad_accum_steps) == 0) or (step == num_batches)
             if should_step:
                 if args.grad_clip_norm > 0:
+                    if use_scaler:
+                        scaler.unscale_(optimizer)
                     grad_norm = torch.nn.utils.clip_grad_norm_(
                         [p for p in model.parameters() if p.requires_grad],
                         max_norm=args.grad_clip_norm,
                     )
                     if not torch.isfinite(grad_norm):
-                        print(
-                            f"[stage2] warning: non-finite grad norm at epoch={epoch} step={step}, skipping optimizer step",
-                            flush=True,
-                        )
+                        print(f"[stage2] warning: non-finite grad norm at epoch={epoch} step={step}, skipping",
+                              flush=True)
                         optimizer.zero_grad(set_to_none=True)
                         continue
-                optimizer.step()
+                if use_scaler:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
+                scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-            if step == num_batches:
+            if progress_bar is not None:
+                update_idx = min(num_updates, math.ceil(step / max(1, args.grad_accum_steps)))
+                progress_bar.set_postfix(loss=f"{loss.item():.4f}", update=f"{update_idx}/{num_updates}")
+            elif step == 1 or step % args.log_every == 0 or step == num_batches:
                 elapsed = time.perf_counter() - epoch_start
                 eta = (elapsed / step) * (num_batches - step) if step > 0 else 0.0
                 update_idx = min(num_updates, math.ceil(step / max(1, args.grad_accum_steps)))
@@ -684,7 +972,8 @@ def run_stage2(args, processor, model, train_data, val_data, device, dtype):
 
         val_acc = None
         if val_data:
-            val_acc, _ = evaluate(model, processor, tokenizer, val_data, device, args.max_new_tokens)
+            val_metrics, _ = evaluate(model, processor, tokenizer, val_data, device, args.max_new_tokens)
+            val_acc = val_metrics["exact_match"]
             best_acc = max(best_acc, val_acc)
         avg_loss = sum(losses) / max(1, len(losses))
         epoch_time = time.perf_counter() - epoch_start
@@ -785,9 +1074,6 @@ def run_eval(args, processor, model, test_data, device):
     else:
         print("[eval] KHÔNG nạp checkpoint. Đang chạy Baseline 1 (Zero-shot InstructBLIP gốc)!")
 
-    tokenizer = processor.tokenizer
-    metrics, rows = evaluate(model, processor, tokenizer, test_data, device, args.max_new_tokens)
-
     if args.stage2_adapter is not None:
         lora_prefixes = [p.strip() for p in args.lora_target_prefixes.split(",") if p.strip()]
         inject_lora(
@@ -797,17 +1083,53 @@ def run_eval(args, processor, model, test_data, device):
             alpha=args.lora_alpha,
             dropout=args.lora_dropout,
         )
-        load_state_dict(model, args.stage2_adapter, strict=False)
+        if not args.stage2_adapter.exists():
+            raise FileNotFoundError(f"Stage2 adapter not found: {args.stage2_adapter}")
+
+        print(f"[*] Đang nạp LoRA Adapter từ: {args.stage2_adapter}")
+        checkpoint = torch.load(args.stage2_adapter, map_location="cpu")
+        state_dict = checkpoint["model_state_dict"] if isinstance(checkpoint,
+                                                                  dict) and "model_state_dict" in checkpoint else checkpoint
+        model.load_state_dict(state_dict, strict=False)
 
     tokenizer = processor.tokenizer
-    metrics, rows = evaluate(model, processor, tokenizer, test_data, device, args.max_new_tokens)
-    print(
-        f"[eval] Exact Match: {metrics['exact_match']:.4f} | BLEU: {metrics['bleu']:.4f} | ROUGE-L: {metrics['rouge_l']:.4f}")
+    metrics, rows = evaluate(
+        model,
+        processor,
+        tokenizer,
+        test_data,
+        device,
+        args.max_new_tokens,
+        eval_format=args.eval_format,
+    )
+    if args.eval_format == "choice":
+        print(f"[eval] Accuracy: {metrics['accuracy']:.4f}")
+    elif args.eval_format == "blank":
+        print(
+            f"[eval] Exact Match: {metrics['exact_match']:.4f} | "
+            f"Accuracy: {metrics['accuracy']:.4f} | "
+            f"BLEU-1: {metrics['bleu1']:.4f}"
+        )
+    else:
+        print(
+            f"[eval] Exact Match: {metrics['exact_match']:.4f} | "
+            f"Accuracy: {metrics['accuracy']:.4f} | "
+            f"BLEU-1: {metrics['bleu1']:.4f} | "
+            f"ROUGE-L: {metrics['rouge_l']:.4f}"
+        )
     if args.output_predictions:
         args.output_predictions.parent.mkdir(parents=True, exist_ok=True)
         with args.output_predictions.open("w", encoding="utf-8") as f:
             json.dump(rows, f, indent=2, ensure_ascii=False)
         print(f"[eval] wrote predictions to {args.output_predictions}")
+
+
+def save_state_dict(model: nn.Module, path: Path, only_lora: bool = False):
+    state = model.state_dict()
+    if only_lora:
+        state = {k: v for k, v in state.items() if "lora_A" in k or "lora_B" in k}
+    torch.save(state, path)
+    print(f"[*] Đã lưu checkpoint tại: {path}")
 
 
 def main():
@@ -830,11 +1152,22 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-answer-length", type=int, default=32)
     parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument(
+        "--eval-format",
+        choices=["open", "blank", "choice"],
+        default="open",
+        help="How to build prompts and metrics for eval",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--dtype", choices=["auto", "float32", "float16", "bfloat16"], default="auto")
     parser.add_argument("--resume-from", type=Path, default=None, help="Resume from a saved training checkpoint")
     parser.add_argument("--grad-accum-steps", type=int, default=1, help="Gradient accumulation steps")
-    parser.add_argument("--log-every", type=int, default=10, help="Print training progress every N steps")
+    parser.add_argument(
+        "--log-every",
+        type=int,
+        default=0,
+        help="Print training progress every N steps; set 0 to show only a tqdm progress bar",
+    )
     parser.add_argument(
         "--grad-clip-norm",
         type=float,
@@ -892,6 +1225,7 @@ def main():
     print(f"[model] using: {model_id}")
     print(f"[model] device={device} dtype={dtype_name}")
     processor, model = load_model(model_id, device=device, dtype=dtype)
+    model.config.pad_token_id = processor.tokenizer.pad_token_id
     tokenizer = processor.tokenizer
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
