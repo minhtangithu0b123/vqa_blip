@@ -100,7 +100,7 @@ def build_prompt(question: str, choices: list[str]) -> str:
     lines = [f"Question: {question.strip()}", "Choices:"]
     labels = ["A", "B", "C", "D"]
     for label, choice in zip(labels, choices):
-        lines.append(f"{label}. {choice.strip()}")
+        lines.append(f"{label}. {strip_choice_prefix(choice)}")
     lines.append("Answer:")
     return "\n".join(lines)
 

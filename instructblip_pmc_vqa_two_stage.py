@@ -47,8 +47,55 @@ def normalize_text(text: str) -> str:
     return " ".join(text.lower().strip().split())
 
 
+def normalize_text_relaxed(text: str) -> str:
+    text = text.lower().strip()
+    text = re.sub(r"^(answer|prediction)\s*:\s*", "", text)
+    text = re.sub(r"\b(a|an|the)\b", " ", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
 def exact_match(prediction: str, target: str) -> bool:
     return normalize_text(prediction) == normalize_text(target)
+
+
+def relaxed_exact_match(prediction: str, target: str) -> bool:
+    return normalize_text_relaxed(prediction) == normalize_text_relaxed(target)
+
+
+def token_f1(prediction: str, target: str) -> float:
+    pred_tokens = normalize_text_relaxed(prediction).split()
+    target_tokens = normalize_text_relaxed(target).split()
+    if not pred_tokens and not target_tokens:
+        return 1.0
+    if not pred_tokens or not target_tokens:
+        return 0.0
+
+    target_counts: dict[str, int] = {}
+    for token in target_tokens:
+        target_counts[token] = target_counts.get(token, 0) + 1
+
+    overlap = 0
+    for token in pred_tokens:
+        count = target_counts.get(token, 0)
+        if count > 0:
+            overlap += 1
+            target_counts[token] = count - 1
+
+    if overlap == 0:
+        return 0.0
+    precision = overlap / len(pred_tokens)
+    recall = overlap / len(target_tokens)
+    return 2 * precision * recall / (precision + recall)
+
+
+def clean_generated_answer(prediction: str) -> str:
+    text = prediction.strip()
+    text = re.sub(r"^(answer|prediction)\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+    for separator in ["\n", "\r", ";"]:
+        if separator in text:
+            text = text.split(separator, 1)[0].strip()
+    return text.strip(" \t\"'")
 
 
 def strip_choice_prefix(choice: str) -> str:
@@ -509,7 +556,7 @@ def make_batch(
     from PIL import Image
 
     images = [Image.open(s.image).convert("RGB") for s in batch]
-    questions = [s.question for s in batch]
+    questions = [s.blank_question or s.question for s in batch]
     answers = [s.answer for s in batch]
 
     inputs = processor(images=images, text=questions, padding=True, return_tensors="pt")
